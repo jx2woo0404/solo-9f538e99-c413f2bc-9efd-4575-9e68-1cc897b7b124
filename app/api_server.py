@@ -26,6 +26,9 @@ from .k8s_store import JobAlreadyExists, K8sStore
 
 _LABEL_SLOT = "drill/slot-uid"
 _NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+_SA_USER_RE = re.compile(r"^system:serviceaccount:([a-z0-9]([-a-z0-9]*[a-z0-9])?):([a-z0-9]([-a-z0-9]*[a-z0-9])?)$")
+_RESOURCES = {"pods", "events"}
+_VERBS = {"list"}
 
 store = K8sStore(settings.API_DB)
 
@@ -108,8 +111,129 @@ def sim_requests() -> dict[str, Any]:
 @app.post("/sim/reset", tags=["演练核对"])
 def sim_reset() -> dict[str, Any]:
     store.reset()
-    store.log_request("POST", "/sim/reset", 200, "all jobs and request logs cleared")
+    store.log_request("POST", "/sim/reset", 200,
+                      "jobs and request logs cleared (rbac policies retained)")
     return {"reset": True, "jobs_count": store.count()}
+
+
+# --------------------------------------------------------------- RBAC 模拟配置
+@app.get("/sim/rbac", tags=["RBAC 模拟"])
+def sim_rbac_list(subject_namespace: str | None = None,
+                  subject_name: str | None = None) -> dict[str, Any]:
+    """列出模拟 RBAC 授权策略（可按 ServiceAccount 过滤）。"""
+    items = store.list_rbac_policies(subject_namespace, subject_name)
+    return {"count": len(items), "items": items}
+
+
+@app.post("/sim/rbac", tags=["RBAC 模拟"])
+async def sim_rbac_upsert(request: Request) -> JSONResponse:
+    """登记/覆盖一条模拟 RBAC 策略。
+
+    集群级示例：
+      {"subject":{"namespace":"inspection","name":"inspector-sa"},
+       "scope":"cluster","resource":"pods","verb":"list","allowed":true}
+    命名空间级示例（scope=namespace 时 namespace 必填）：
+      {"subject":{"namespace":"inspection","name":"inspector-sa"},
+       "scope":"namespace","namespace":"team-a","resource":"events",
+       "verb":"list","allowed":true}
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _k8s_error(400, "BadRequest", "request body must be JSON")
+    subject = body.get("subject") or {}
+    subject_namespace = subject.get("namespace")
+    subject_name = subject.get("name")
+    scope = body.get("scope")
+    namespace = body.get("namespace")
+    resource = body.get("resource")
+    verb = body.get("verb")
+    allowed = bool(body.get("allowed", False))
+    if not subject_namespace or not _NAME_RE.match(subject_namespace) or len(subject_namespace) > 63:
+        return _k8s_error(422, "Invalid", "subject.namespace 缺失或不符合 RFC1123 标签")
+    if not subject_name or not _NAME_RE.match(subject_name) or len(subject_name) > 63:
+        return _k8s_error(422, "Invalid", "subject.name 缺失或不符合 RFC1123 标签")
+    if scope not in ("cluster", "namespace"):
+        return _k8s_error(422, "Invalid", "scope 必须是 cluster 或 namespace")
+    if scope == "cluster" and namespace:
+        return _k8s_error(422, "Invalid", "集群级策略不应携带 namespace")
+    if scope == "namespace" and (not namespace or not _NAME_RE.match(namespace)):
+        return _k8s_error(422, "Invalid", "命名空间级策略必须提供合法 namespace")
+    if resource not in _RESOURCES:
+        return _k8s_error(422, "Invalid", f"resource 仅支持 {sorted(_RESOURCES)}")
+    if verb not in _VERBS:
+        return _k8s_error(422, "Invalid", f"verb 仅支持 {sorted(_VERBS)}")
+    try:
+        policy = store.upsert_rbac_policy(
+            subject_namespace=subject_namespace, subject_name=subject_name,
+            scope=scope, namespace=namespace, resource=resource, verb=verb,
+            allowed=allowed,
+        )
+    except ValueError as exc:
+        return _k8s_error(422, "Invalid", str(exc))
+    return JSONResponse(status_code=201, content={"policy": policy})
+
+
+@app.post("/sim/rbac/reset", tags=["RBAC 模拟"])
+def sim_rbac_reset() -> dict[str, Any]:
+    """清空全部模拟 RBAC 策略（不影响 Job）。"""
+    store.reset_rbac()
+    store.log_request("POST", "/sim/rbac/reset", 200, "all rbac policies cleared")
+    return {"reset": True}
+
+
+# ------------------------------------------------- authorization.k8s.io/v1 SAR
+@app.post("/apis/authorization.k8s.io/v1/subjectaccessreviews", tags=["授权核查"])
+async def subject_access_review(request: Request) -> JSONResponse:
+    """模拟 Kubernetes SubjectAccessReview：按模拟 RBAC 策略返回 allowed。
+
+    仅接受 ServiceAccount 主体（user 形如
+    ``system:serviceaccount:<namespace>:<name>``），资源限于 pods/events、
+    动词限于 list；未配置任何匹配策略时默认拒绝（NoPolicyMatched）。
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _k8s_error(400, "BadRequest", "request body must be JSON")
+
+    spec = body.get("spec") or {}
+    user = spec.get("user", "")
+    match = _SA_USER_RE.match(user or "")
+    if not match:
+        return _k8s_error(
+            422, "Invalid",
+            "仅支持 ServiceAccount 主体：spec.user 须为 "
+            "system:serviceaccount:<namespace>:<name>",
+        )
+    subject_namespace, subject_name = match.group(1), match.group(3)
+    resource_attributes = spec.get("resourceAttributes") or {}
+    resource = resource_attributes.get("resource")
+    verb = resource_attributes.get("verb")
+    namespace = resource_attributes.get("namespace")
+    if resource not in _RESOURCES or verb not in _VERBS:
+        return _k8s_error(
+            422, "Invalid",
+            f"本模拟仅支持 resource={sorted(_RESOURCES)} 且 verb={sorted(_VERBS)} 的核查",
+        )
+    if namespace is not None and not _NAME_RE.match(namespace):
+        return _k8s_error(422, "Invalid", f"非法命名空间名: {namespace!r}")
+
+    decision = store.evaluate_access(
+        subject_namespace=subject_namespace, subject_name=subject_name,
+        resource=resource, verb=verb, namespace=namespace,
+    )
+    return JSONResponse(
+        status_code=201,
+        content={
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SubjectAccessReview",
+            "status": {
+                "allowed": decision["allowed"],
+                "reason": decision["reason"],
+                "evaluatedPolicy": decision["evaluated_policy"],
+            },
+        },
+    )
 
 
 @app.get("/apis/batch/v1/namespaces/{namespace}/jobs", tags=["K8s API"])

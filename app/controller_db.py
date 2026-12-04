@@ -107,7 +107,10 @@ class ControllerStore:
                     real_started TEXT NOT NULL,
                     real_finished TEXT,
                     summary TEXT,
-                    note TEXT
+                    note TEXT,
+                    auth_check_quota INTEGER,
+                    auth_checks_used INTEGER NOT NULL DEFAULT 0,
+                    authz_snapshot TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS api_calls (
@@ -158,6 +161,20 @@ class ControllerStore:
                 "VALUES(1, 'off', 0, 1, ?)",
                 (now_real_iso(),),
             )
+            # 轻量迁移：旧库的 rounds 表没有授权核查列时补齐
+            round_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(rounds)").fetchall()
+            }
+            if "auth_check_quota" not in round_cols:
+                self._conn.execute(
+                    "ALTER TABLE rounds ADD COLUMN auth_check_quota INTEGER"
+                )
+            if "auth_checks_used" not in round_cols:
+                self._conn.execute(
+                    "ALTER TABLE rounds ADD COLUMN auth_checks_used INTEGER NOT NULL DEFAULT 0"
+                )
+            if "authz_snapshot" not in round_cols:
+                self._conn.execute("ALTER TABLE rounds ADD COLUMN authz_snapshot TEXT")
 
     # ------------------------------------------------------------------ config
     def save_config(self, payload: dict[str, Any], initial_clock_utc: str) -> None:
@@ -250,23 +267,31 @@ class ControllerStore:
             )
 
     # ------------------------------------------------------------------ rounds
-    def create_round(self, quota: int, virtual_start: str, note: str | None) -> int:
+    def create_round(
+        self, quota: int, virtual_start: str, note: str | None,
+        auth_check_quota: int | None = None,
+    ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO rounds(quota, calls_used, status, virtual_start, "
-                "real_started, note) VALUES (?, 0, 'running', ?, ?, ?)",
-                (quota, virtual_start, now_real_iso(), note),
+                "real_started, note, auth_check_quota, auth_checks_used) "
+                "VALUES (?, 0, 'running', ?, ?, ?, ?, 0)",
+                (quota, virtual_start, now_real_iso(), note, auth_check_quota),
             )
             return int(cur.lastrowid)
 
     def finish_round(
-        self, round_id: int, status: str, calls_used: int, summary: str, virtual_end: str
+        self, round_id: int, status: str, calls_used: int, summary: str, virtual_end: str,
+        auth_checks_used: int = 0, authz_snapshot: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "UPDATE rounds SET status=?, calls_used=?, summary=?, virtual_end=?, "
-                "real_finished=? WHERE id=?",
-                (status, calls_used, summary, virtual_end, now_real_iso(), round_id),
+                "real_finished=?, auth_checks_used=?, authz_snapshot=? WHERE id=?",
+                (status, calls_used, summary, virtual_end, now_real_iso(),
+                 auth_checks_used,
+                 json.dumps(authz_snapshot, ensure_ascii=False) if authz_snapshot is not None
+                 else None, round_id),
             )
 
     def list_rounds(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -274,12 +299,23 @@ class ControllerStore:
             rows = self._conn.execute(
                 "SELECT * FROM rounds ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        items = [dict(r) for r in rows]
+        for item in items:
+            item["authz_snapshot"] = (
+                json.loads(item["authz_snapshot"]) if item.get("authz_snapshot") else None
+            )
+        return items
 
     def get_round(self, round_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM rounds WHERE id=?", (round_id,)).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        item = dict(row)
+        item["authz_snapshot"] = (
+            json.loads(item["authz_snapshot"]) if item.get("authz_snapshot") else None
+        )
+        return item
 
     # ------------------------------------------------------------------ calls
     def add_call(self, *, round_id: int, seq: int, kind: str, op: str,

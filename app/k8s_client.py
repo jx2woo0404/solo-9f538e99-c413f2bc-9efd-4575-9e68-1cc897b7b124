@@ -56,42 +56,115 @@ class AlreadyExists(K8sClientError):
         self.name = name
 
 
-def build_job_manifest(slot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """根据计划点构造 K8s Job 清单；name 与 slot-uid 都是稳定幂等键。"""
+def build_job_manifest(
+    slot: dict[str, Any],
+    config: dict[str, Any],
+    restricted: dict[str, Any] | None = None,
+    job_namespace: str | None = None,
+) -> dict[str, Any]:
+    """根据计划点构造 K8s Job 清单；name 与 slot-uid 都是稳定幂等键。
+
+    ``restricted`` 给出受限巡检选项时：
+    * Job 以指定 ServiceAccount 运行（``spec.template.spec.serviceAccountName``）；
+    * 巡检脚本不再使用 ``-A`` 全集群扫描，而是**逐命名空间**只执行获准的
+      pods/events list 命令；
+    * 授权快照（每项 allowed/unverified）写入注解，便于事后核对。
+
+    ``job_namespace`` 可覆盖 Job 落库命名空间（受限 Job 固定落在 SA 所在命名空间）。
+    """
     local_desc = (
         f"{slot['local_date']} {slot['local_clock']} {slot['tz_abbr']} "
         f"(UTC{slot['utc_offset_minutes'] // 60:+d}, fold={slot['fold']})"
     )
-    inspect_script = (
-        "set -e; "
-        "echo '[cron-drill] New York 01:30 inspection start'; "
-        "echo 'scheduled_utc=" + slot["utc_scheduled"] + "'; "
-        "echo 'slot_uid=" + slot["slot_uid"] + "'; "
-        "kubectl get nodes -o wide; "
-        "kubectl get pods -A; "
-        "kubectl get events -A --sort-by=.lastTimestamp | tail -n 50; "
-        "echo '[cron-drill] inspection done'"
-    )
+    namespace = job_namespace or config.get("namespace", "inspection")
+    if restricted:
+        granted = restricted.get("granted") or {}
+        lines = [
+            "set -eu; ",
+            "echo '[cron-drill] restricted New York 01:30 inspection start'; "
+            f"echo 'scheduled_utc={slot['utc_scheduled']}'; "
+            f"echo 'slot_uid={slot['slot_uid']}'; "
+            f"echo 'service_account={restricted['service_account']}'; ",
+        ]
+        any_grant = False
+        for ns in restricted.get("target_namespaces", []):
+            resources = sorted(granted.get(ns, []))
+            if not resources:
+                lines.append(
+                    f"echo 'skip namespace {ns}: no verified list grant'; "
+                )
+                continue
+            any_grant = True
+            joined = ",".join(resources)
+            lines.append(
+                f"echo '== namespace {ns} (granted: {joined}) =='; "
+            )
+            if "events" in resources:
+                lines.append(
+                    f"kubectl get events -n {ns} "
+                    "--sort-by=.lastTimestamp | tail -n 50; "
+                )
+            if "pods" in resources:
+                lines.append(f"kubectl get pods -n {ns} -o wide; ")
+        if not any_grant:
+            lines.append("echo 'no namespace grants: nothing to inspect'; ")
+        lines.append("echo '[cron-drill] restricted inspection done'")
+        inspect_script = "".join(lines)
+    else:
+        inspect_script = (
+            "set -e; "
+            "echo '[cron-drill] New York 01:30 inspection start'; "
+            "echo 'scheduled_utc=" + slot["utc_scheduled"] + "'; "
+            "echo 'slot_uid=" + slot["slot_uid"] + "'; "
+            "kubectl get nodes -o wide; "
+            "kubectl get pods -A; "
+            "kubectl get events -A --sort-by=.lastTimestamp | tail -n 50; "
+            "echo '[cron-drill] inspection done'"
+        )
+    labels = {
+        "app.kubernetes.io/name": "cron-inspection",
+        "app.kubernetes.io/managed-by": "cron-drill-controller",
+        "drill/schedule": "new-york-daily-0130",
+        "drill/timezone": config.get("timezone", "America/New_York"),
+        "drill/local-time": config.get("local_time", "01:30"),
+        "drill/slot-uid": slot["slot_uid"],
+        "drill/utc-scheduled": slot["utc_scheduled"],
+        "drill/fold": str(slot["fold"]),
+    }
+    annotations = {
+        "drill/local-occurrence": local_desc,
+        "drill/round": "catch-up-reconcile",
+    }
+    pod_spec: dict[str, Any] = {
+        "restartPolicy": "Never",
+        "containers": [
+            {
+                "name": "inspector",
+                "image": "bitnami/kubectl:1.31",
+                "command": ["/bin/sh", "-c", inspect_script],
+                "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}},
+            }
+        ],
+    }
+    if restricted:
+        labels["drill/inspection-mode"] = "restricted"
+        labels["drill/service-account"] = restricted["service_account"]
+        labels["drill/target-namespaces"] = ",".join(restricted.get("target_namespaces", []))
+        annotations["drill/authz-subject"] = (
+            f"system:serviceaccount:{namespace}:{restricted['service_account']}"
+        )
+        annotations["drill/authz-snapshot"] = json.dumps(
+            restricted.get("granted") or {}, ensure_ascii=False, sort_keys=True
+        )
+        pod_spec["serviceAccountName"] = restricted["service_account"]
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
             "name": slot["job_name"],
-            "namespace": config.get("namespace", "inspection"),
-            "labels": {
-                "app.kubernetes.io/name": "cron-inspection",
-                "app.kubernetes.io/managed-by": "cron-drill-controller",
-                "drill/schedule": "new-york-daily-0130",
-                "drill/timezone": config.get("timezone", "America/New_York"),
-                "drill/local-time": config.get("local_time", "01:30"),
-                "drill/slot-uid": slot["slot_uid"],
-                "drill/utc-scheduled": slot["utc_scheduled"],
-                "drill/fold": str(slot["fold"]),
-            },
-            "annotations": {
-                "drill/local-occurrence": local_desc,
-                "drill/round": "catch-up-reconcile",
-            },
+            "namespace": namespace,
+            "labels": labels,
+            "annotations": annotations,
         },
         "spec": {
             # 对应原始 CronJob：纽约当地每天 01:30（时区由 timeZone 声明）
@@ -101,17 +174,7 @@ def build_job_manifest(slot: dict[str, Any], config: dict[str, Any]) -> dict[str
             "ttlSecondsAfterFinished": 86400,
             "template": {
                 "metadata": {"labels": {"app.kubernetes.io/name": "cron-inspection"}},
-                "spec": {
-                    "restartPolicy": "Never",
-                    "containers": [
-                        {
-                            "name": "inspector",
-                            "image": "bitnami/kubectl:1.31",
-                            "command": ["/bin/sh", "-c", inspect_script],
-                            "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}},
-                        }
-                    ],
-                },
+                "spec": pod_spec,
             },
         },
     }
@@ -138,6 +201,44 @@ class DrillK8sClient:
         resp = self._http.post("/sim/reset")
         resp.raise_for_status()
         return resp.json()
+
+    SAR_PATH = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+
+    def subject_access_review(
+        self, *, service_account_namespace: str, service_account_name: str,
+        resource: str, verb: str, namespace: str | None,
+    ) -> dict[str, Any]:
+        """通过真实 HTTP 发起一次 SubjectAccessReview，返回 status 字典。
+
+        namespace=None 表示集群级（非命名空间范围）核查。传输失败抛
+        K8sClientError，由调用方记入台账并计为一次已发出的核查。
+        """
+        payload = {
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SubjectAccessReview",
+            "spec": {
+                "user": (
+                    f"system:serviceaccount:{service_account_namespace}:"
+                    f"{service_account_name}"
+                ),
+                "resourceAttributes": {
+                    "namespace": namespace,
+                    "verb": verb,
+                    "resource": resource,
+                },
+            },
+        }
+        try:
+            resp = self._http.post(self.SAR_PATH, json=payload)
+        except httpx.HTTPError as exc:
+            raise K8sClientError(f"SubjectAccessReview 请求失败: {exc!r}") from exc
+        if resp.status_code >= 400:
+            raise K8sClientError(
+                f"SubjectAccessReview 被拒绝受理 {resp.status_code}: {resp.text[:300]}",
+                http_status=resp.status_code,
+            )
+        body = resp.json()
+        return body.get("status", {}) or {}
 
     def _jobs_path(self, namespace: str) -> str:
         return f"/apis/batch/v1/namespaces/{namespace}/jobs"

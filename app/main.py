@@ -63,9 +63,11 @@ app = FastAPI(
         {"name": "演练控制", "description": "初始化/重置演练场景：填写停摆区间与补跑时限"},
         {"name": "时钟", "description": "手动推进演练用虚拟时钟"},
         {"name": "故障注入", "description": "模拟创建请求未落库断开 / 建成后丢回执"},
-        {"name": "控制器轮次", "description": "按 API Server 调用额度执行恢复轮次、重启控制器"},
+        {"name": "控制器轮次", "description": "按 API Server 调用额度执行恢复轮次、重启控制器；支持受限巡检授权核查"},
         {"name": "查询", "description": "计划点建成状态、轮次与逐次 API 调用台账、Markdown 报告"},
         {"name": "K8s API", "description": "被模拟的 Kubernetes Batch/v1 Job API"},
+        {"name": "授权核查", "description": "模拟 authorization.k8s.io SubjectAccessReview"},
+        {"name": "RBAC 模拟", "description": "为模拟 Kubernetes API 配置 ServiceAccount 的 pods/events list 授权"},
         {"name": "模拟 API", "description": "模拟 API Server 自身健康检查"},
         {"name": "演练核对", "description": "直接核对模拟 API 中的 Job 与请求日志"},
     ],
@@ -82,6 +84,18 @@ CONFIG_DOC_EXAMPLE: dict[str, Any] = {
     "outage_end": "2026-11-01T07:30:00Z",
     "catchup_deadline": "2026-11-01T12:00:00Z",
     "namespace": "inspection",
+}
+
+
+# /docs 中 POST /api/controller/round 的受限巡检示例
+RESTRICTED_ROUND_EXAMPLE: dict[str, Any] = {
+    "quota": 20,
+    "note": "受限巡检轮：先核查 inspector-sa 授权",
+    "inspection": {
+        "service_account": "inspector-sa",
+        "target_namespaces": ["team-a", "team-b"],
+        "auth_check_quota": 6,
+    },
 }
 
 
@@ -147,7 +161,8 @@ def root() -> dict[str, Any]:
             "POST /api/drill/config 填写停摆区间与补跑时限",
             "POST /api/clock/advance 推进虚拟时钟到恢复时刻",
             "POST /api/fault 可选：注入断开/丢回执故障",
-            "POST /api/controller/round 按 API 额度执行恢复轮次",
+            "POST /api/controller/round 按 Job 额度执行恢复轮次（inspection 字段可开启受限巡检授权核查）",
+            "模拟 API: POST /sim/rbac 可为 ServiceAccount 配置 pods/events 的集群级/命名空间级 list 授权",
             "POST /api/controller/restart 重启控制器（或 docker compose restart controller）",
             "GET /api/overview 查看计划点建成情况与各轮调用",
         ],
@@ -331,8 +346,34 @@ def set_fault(body: FaultIn) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- controller
 @app.post("/api/controller/round", tags=["控制器轮次"],
-          summary="执行一个恢复轮次（设置本轮 API 调用额度）")
-def run_controller_round(body: RoundIn) -> dict[str, Any]:
+          summary="执行一个恢复轮次（设置 Job 调用额度；可选受限巡检授权核查）")
+def run_controller_round(
+    body: RoundIn = Body(
+        ...,
+        openapi_examples={
+            "plain_catchup": {
+                "summary": "普通补跑轮（仅 Job API 额度，沿用原全权限行为）",
+                "value": {"quota": 2, "note": "恢复第一轮，额度2"},
+            },
+            "restricted_inspection": {
+                "summary": "受限巡检轮：核查 SA 对 pods/events 的 list 授权后再建 Job",
+                "value": RESTRICTED_ROUND_EXAMPLE,
+            },
+            "restricted_quota_one": {
+                "summary": "授权核查额度=1：只发出首个集群级 SAR，其余项未核实",
+                "value": {
+                    "quota": 20,
+                    "note": "授权核查额度 1 的边界演练",
+                    "inspection": {
+                        "service_account": "inspector-sa",
+                        "target_namespaces": ["team-a", "team-b"],
+                        "auth_check_quota": 1,
+                    },
+                },
+            },
+        },
+    ),
+) -> dict[str, Any]:
     cfg = store.get_config()
     if cfg is None:
         raise HTTPException(status_code=409, detail="尚未配置演练，请先 POST /api/drill/config")
@@ -347,12 +388,34 @@ def run_controller_round(body: RoundIn) -> dict[str, Any]:
                 "控制器仍处于停摆区间，请先用 POST /api/clock/advance 推进到恢复时刻"
             ),
         )
+    inspection: dict[str, Any] | None = None
+    if body.inspection is not None:
+        inspection = {
+            "service_account": body.inspection.service_account,
+            "target_namespaces": body.inspection.target_namespaces,
+            "auth_check_quota": body.inspection.auth_check_quota,
+        }
     try:
-        result = run_round(store, client, quota=body.quota, now=now, note=body.note)
+        result = run_round(
+            store, client, quota=body.quota, now=now, note=body.note,
+            inspection=inspection,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     result["clock_utc"] = now_iso
     result["fault_after_round"] = store.get_fault()
+    if inspection is not None:
+        result["inspection_request"] = inspection
+        store.add_event(
+            "restricted_round",
+            detail=(
+                f"sa={inspection['service_account']} "
+                f"targets={inspection['target_namespaces']} "
+                f"auth_quota={inspection['auth_check_quota']} "
+                f"status={result['round']['status']}"
+            ),
+            virtual_time=now_iso,
+        )
     return result
 
 
@@ -405,6 +468,9 @@ def list_rounds() -> dict[str, Any]:
         )
         r["create_calls"] = sum(
             1 for c in store.list_calls(r["id"]) if c["kind"] == "create"
+        )
+        r["authz_calls"] = sum(
+            1 for c in store.list_calls(r["id"]) if c["kind"] == "authz"
         )
     return {"count": len(rounds), "items": rounds}
 
@@ -482,12 +548,58 @@ def markdown_report() -> str:
         calls = store.list_calls(r["id"])
         q = sum(1 for c in calls if c["kind"] == "query")
         c_ = sum(1 for c in calls if c["kind"] == "create")
+        a = sum(1 for c in calls if c["kind"] == "authz")
+        quota_text = f"额度 {r['quota']}，已用 {r['calls_used']}"
+        if r.get("auth_check_quota") is not None:
+            quota_text += (
+                f"；授权核查额度 {r['auth_check_quota']}，"
+                f"实发 SAR {r.get('auth_checks_used', 0)}"
+            )
         lines.append(
-            f"### Round #{r['id']} — {r['status']}（额度 {r['quota']}，"
-            f"已用 {r['calls_used']}：查询 {q} / 创建 {c_}）"
+            f"### Round #{r['id']} — {r['status']}（{quota_text}："
+            f"查询 {q} / 创建 {c_} / 授权 {a}）"
         )
         if r.get("note"):
             lines.append(f"备注：{r['note']}")
+        snapshot = r.get("authz_snapshot")
+        if snapshot:
+            lines.append("")
+            lines.append(
+                f"受限巡检授权核查：主体 `{snapshot['subject']}`；"
+                f"目标命名空间 {', '.join(snapshot['target_namespaces'])}；"
+                f"实发 SAR {snapshot['auth_checks_used']}/"
+                f"{snapshot['auth_check_quota']}"
+            )
+            lines.append("")
+            lines.append("| 命名空间 | 资源 | 动词 | 结论 | 来源 | 实发请求 | 原因 |")
+            lines.append("|---|---|---|---|---|---|---|")
+            verdict_zh = {"allowed": "允许", "denied": "拒绝", "unverified": "未核实"}
+            for item in snapshot["items"]:
+                lines.append(
+                    f"| {item['namespace']} | {item['resource']} | {item['verb']} | "
+                    f"{verdict_zh.get(item['verdict'], item['verdict'])} | "
+                    f"{item.get('source', '—')} | "
+                    f"{'是' if item.get('request_sent') else '否'} | "
+                    f"{item.get('reason') or item.get('detail') or '—'} |"
+                )
+            lines.append("")
+            lines.append(
+                "实际核查请求（按发出顺序）："
+                + "；".join(
+                    f"{req['resource']}/list@"
+                    f"{req['namespace'] or 'cluster'}="
+                    f"{verdict_zh.get(req['verdict'], req['verdict'])}"
+                    for req in snapshot["requests"]
+                )
+            )
+            lines.append("")
+            lines.append(
+                "逐命名空间获准资源："
+                + "；".join(
+                    f"{ns} -> {('、'.join(res) if res else '无')}"
+                    for ns, res in snapshot["granted"].items()
+                )
+            )
         lines.append("")
         lines.append("| seq | 类型 | 操作 | 计划点 | 方法/路径 | HTTP | 结果 | 发出 |")
         lines.append("|---|---|---|---|---|---|---|---|")

@@ -13,7 +13,11 @@
   2. Job **建成后丢失回执**；
 - 恢复按**轮（round）**进行，每轮可设 **API Server 调用额度**，查询与创建都扣额度，
   用尽即停、下一轮继续；
-- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**。
+- **受限巡检（可选）**：轮次可指定 Job 所用 ServiceAccount、目标命名空间与**独立的
+  授权核查次数上限**；控制器通过 HTTP 发 SubjectAccessReview 核查 pods/events 的
+  list 授权（集群级允许覆盖全部目标命名空间；集群拒绝后逐命名空间降级核查），
+  无获准项暂缓建单、有获准项才创建只巡检获准资源的受限 Job；
+- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**（含授权核查）。
 
 ---
 
@@ -86,6 +90,66 @@
 - `GET /api/calls?round_id=&slot_uid=`：全部 API 调用明细；
 - `GET /api/report`：直接返回中文 Markdown 演练报告（计划点表 + 每轮调用表）；
 - 模拟 API 侧 `GET http://localhost:8001/sim/jobs`、`/sim/requests` 可独立核对“是否真的建成/请求是否到达”。
+
+### 6. 受限巡检与授权核查（本次新增）
+
+值班员在 `/docs` 的 `POST /api/controller/round` 请求体中可选填写 `inspection`：
+
+```json
+{
+  "quota": 20,
+  "note": "受限巡检轮",
+  "inspection": {
+    "service_account": "inspector-sa",
+    "target_namespaces": ["team-a", "team-b"],
+    "auth_check_quota": 6
+  }
+}
+```
+
+- `service_account`：补跑 Job 使用的 ServiceAccount（位于 Job 所在命名空间，
+  即演练配置中的 `namespace`，默认 `inspection`）；
+- `target_namespaces`：本轮要巡检的命名空间（自动去重、排序，RFC1123 校验）；
+- `auth_check_quota`：本轮**授权核查（SubjectAccessReview）次数上限**，
+  按实发次数**单独计数**，与 Job 查询/创建的 `quota` 互不占用；额度用尽而未发出的
+  核查项结论为 `unverified`（未核实），不计入实发次数。
+
+**模拟 Kubernetes API 的 RBAC 配置**（`http://localhost:8001/docs`，标签「RBAC 模拟」）：
+
+```bash
+# 集群级允许（覆盖全部目标命名空间）
+curl -X POST localhost:8001/sim/rbac -H 'Content-Type: application/json' -d '{
+  "subject":{"namespace":"inspection","name":"inspector-sa"},
+  "scope":"cluster","resource":"pods","verb":"list","allowed":true}'
+# 命名空间级允许（仅对该命名空间生效）
+curl -X POST localhost:8001/sim/rbac -H 'Content-Type: application/json' -d '{
+  "subject":{"namespace":"inspection","name":"inspector-sa"},
+  "scope":"namespace","namespace":"team-a","resource":"events",
+  "verb":"list","allowed":true}'
+# 查看/清空：GET /sim/rbac、POST /sim/rbac/reset
+```
+
+**核查编排（`app/authz.py`，资源固定 pods、events，动词固定 list）**：
+
+1. 每个资源先发起一次**集群级** SAR（`resourceAttributes.namespace` 为空）；
+2. 集群级 **allowed** 即覆盖所有目标命名空间，该资源不再发命名空间级 SAR；
+3. 集群级 **denied**（或未核实）后，仍对每个目标命名空间单独发**命名空间级** SAR；
+4. 每项最终结论三态：`allowed` / `denied` / `unverified`，回包逐项列出并附
+   `source`（cluster_allow / namespace_sar）、是否实发、原因；`requests` 按发出
+   顺序列出每一次实际核查请求。
+
+**建单决策（`app/reconcile.py`）**：
+
+- **至少一项 allowed**：创建使用该 ServiceAccount 的 Job
+  （`spec.template.spec.serviceAccountName`），巡检脚本去掉全集群 `-A` 扫描，
+  改为**逐命名空间**只执行获准资源的 `kubectl get pods/events -n <ns>`；
+  未获准命名空间只打印 skip；授权矩阵写入注解 `drill/authz-snapshot`。
+- **没有任何 allowed**（全 denied 或额度不足全 unverified）：本轮候选计划点
+  置为新状态 `held_authorization`（可重试，非终态），**不发任何 Job API 调用、
+  不建 Job**，回包与计划点 `last_error` 说明原因（含实发 SAR 计数）；
+  调整 RBAC 或追加核查额度后重跑轮次即可继续。
+- 授权核查每轮基于当前策略重新执行；SAR 与 Job 调用在同一台账中以
+  `kind=authz/query/create` 区分，全轮 `seq` 连续，`/api/report` 含授权矩阵小节。
 
 ---
 
@@ -248,6 +312,19 @@ curl -s http://localhost:8001/sim/jobs         # 模拟 API 中实际建成的 J
 curl -s http://localhost:8001/sim/requests     # API 收到的请求日志（佐证断开的 POST 未到达）
 ```
 
+### 步骤 7（可选）：受限巡检轮
+
+1. 在模拟 API 侧给 `inspection/inspector-sa` 配置授权（见上文「6. 受限巡检」的
+   `/sim/rbac` 示例）；
+2. `POST /api/controller/round` 携带 `inspection` 字段（Swagger 已内置
+   `restricted_inspection`、`restricted_quota_one` 两个示例）；
+3. 回包 `authorization.items` 逐项给出允许/拒绝/未核实，`authorization.requests`
+   列出实际发出的 SAR；
+4. 想演示**核查额度=1**：`auth_check_quota` 填 1，只会发出首个集群级 SAR，
+   其余项全部 `unverified`，计划点 `held_authorization`；再到模拟 API 补授权后重跑；
+5. 想演示**局部授权**：集群级显式 `allowed:false`，仅给某命名空间配命名空间级允许，
+   观察降级核查与 Job 脚本中只出现获准的 `kubectl get ... -n <ns>` 命令。
+
 ---
 
 ## 五、实测结果（本环境真实执行）
@@ -258,38 +335,50 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 
 ### 1. 自动化测试
 
-- `pytest tests/ -q`：**13 passed**
+- `pytest tests/ -q`：**20 passed**
   - `tests/test_timeplan.py`（7 项）：拨回日双瞬间/偏移/fold、Job 名稳定、
     相邻日偏移、多日排序、2025 年拨回同样双时刻、ISO 解析；
   - `tests/test_reconcile.py`（6 项）：双时刻额度跨轮、额度 1 卡在查询后、
-    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期。
+    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期；
+  - `tests/test_authz.py`（7 项，本次新增）：集群级允许覆盖且少发 SAR、
+    集群拒绝后逐命名空间降级、**核查额度=1 只发首个集群 SAR 其余未核实**、
+    无获准项 held 后补授权重试、SAR 额度与 Job 额度独立计数、
+    局部授权 Job 清单只含获准命令、不带 inspection 时旧行为不变。
   - 其中“重启”用关闭并重新打开同一 SQLite 文件模拟进程重启，
     内存 Fake API 跨重启保留 Job。
 
 ### 2. 端到端自测（真实 HTTP + 真实进程重启）
 
 `scripts/self_test.py` 默认 `spawn-local` 模式自动拉起两个 uvicorn 进程，
-**52/52 项检查全部通过**（退出码 0），覆盖 S0–S6：
+**81/81 项检查全部通过**（退出码 0），覆盖 S0–S9：
 
 | 场景 | 验证点 | 结果 |
 |---|---|---|
-| S0 | `/docs` 200 且含 Swagger；`/openapi.json` 含全部 10 个端点 | ✅ |
+| S0 | `/docs` 200 且含 Swagger；控制器与模拟 API 的 `/openapi.json` 含全部端点（含 SAR、`/sim/rbac`） | ✅ |
 | S1 | 双 01:30 = 05:30Z(EDT,-240,f0)/06:30Z(EST,-300,f1)；额度 2 两轮续跑；API 恰 2 Job；重复轮次 0 调用不重建 | ✅ 15 项 |
 | S2 | 截止 06:00、07:30 恢复：两点均 `skipped_expired`，0 调用、0 Job | ✅ |
 | S3 | 截止 06:15/06:20 恢复：05:30 点过期跳过、06:30 点未到点保持 scheduled；推进后第二个也过期 | ✅ |
-| S4 | **断开未落库**：台账 `request_sent=0`、API 仅 1 Job、POST 日志仅 1 条；**真实 kill 控制器进程（pid 383→389）并重启**；重启后状态恢复；补跑先 `ok_empty` 再 `ok`；最终 2 Job 无重复 | ✅ 13 项 |
-| S5 | **建成丢回执**：失败调用保留 HTTP 201；API 侧已有 2 Job、2 条 POST；**真实重启（pid 389→395）**；对账轮仅 1 次 `query/ok_found`；第一点全程仅 1 次创建调用 | ✅ 11 项 |
+| S4 | **断开未落库**：台账 `request_sent=0`、API 仅 1 Job、POST 日志仅 1 条；**真实 kill 控制器进程并重启**；重启后状态恢复；补跑先 `ok_empty` 再 `ok`；最终 2 Job 无重复 | ✅ 13 项 |
+| S5 | **建成丢回执**：失败调用保留 HTTP 201；API 侧已有 2 Job、2 条 POST；**真实重启**；对账轮仅 1 次 `query/ok_found`；第一点全程仅 1 次创建调用 | ✅ 11 项 |
 | S6 | 三日 4 时刻；每轮额度 3 经 4 轮（3/3/3/2 次调用）全部建成；Job 名含 `20261031t0530z / 20261101t0530z / 20261101t0630z / 20261102t0630z`；每轮不超额度 | ✅ |
+| S7 | **受限巡检·集群覆盖+额度1**：`auth_check_quota=1` 时实发 SAR 恰 1 次（首个集群级），4 项全 `unverified`、0 Job、计划点 `held_authorization`；补集群级授权后仅 2 次集群 SAR 即覆盖两命名空间，held 点重试建成 2 个带 `serviceAccountName=inspector-sa` 的受限 Job（无 `-A` 扫描）；台账 2 authz+2 query+2 create 且 seq 连续 | ✅ 11 项 |
+| S8 | **受限巡检·局部授权**：集群级 pods/events 均拒绝 → 降级实发 6 次 SAR（2 集群+4 命名空间）；结论 2 允许/2 拒绝；`team-a=pods、team-b=events`；建成的 2 个 Job 脚本**只含获准命令**、注解含授权快照；模拟 API 请求日志 6 条 SAR 可独立核对 | ✅ 10 项 |
+| S9 | **受限巡检·无获准项**：目标账号无任何策略时全 denied、轮次 `held_authorization`、0 Job，回包逐项说明原因；授权按主体隔离（无关账号的策略不生效）；非 SA 主体的 SAR 被 422 拒绝 | ✅ 4 项 |
 
 证据文件：
 
 - 逐项结果表（脚本生成）：[`docs/selftest-report.md`](docs/selftest-report.md)
-- 完整控制台输出（含两次真实重启的 PID 与全部 PASS 明细）：
+- 完整控制台输出（含两次真实重启的 PID 与全部 PASS 明细、S7–S9 受限巡检明细）：
   [`docs/selftest-console.log`](docs/selftest-console.log)
-- 另以 `scripts/run_local.sh` 起常驻栈、用 `--base-url/--api-base` 远程模式
-  跑同一套脚本：**52/52 通过**（该模式重启走 `POST /api/controller/restart`）。
+- 另起常驻双进程做了**手工 HTTP 实测**（与 Compose 同构，仅地址换 127.0.0.1）：
+  核查额度 1 的完整回包（1 实发 + 5 未核实、held 原因）、局部授权下两个 Job 的
+  完整清单（SA、标签、注解、逐命名空间脚本）、模拟 API 侧 7 条 SAR 实收记录、
+  控制器重启后授权快照从 SQLite 完整恢复，均已核对通过。
 - 手工边界检查：错误停摆顺序/空推进/`quota=0`/非法故障模式均 422，
-  未到恢复时刻跑轮次 409，未知轮次 404，`GET /api/report` 返回中文 Markdown；
+  未到恢复时刻跑轮次 409，未知轮次 404；非法 SA 名/`auth_check_quota=0`/
+  SAR 非法资源/RBAC 集群策略误带 namespace 等均 422；
+  `GET /api/report` 返回含授权矩阵的中文 Markdown；
+  旧版 rounds 表（无授权列）经轻量 `ALTER TABLE` 迁移后可正常读写；
   `docker-compose.yml` 通过 YAML 解析与服务/依赖/环境变量结构校验。
 
 **题目点名的两项自测均已实测通过**：双时刻分别建成（S1/S6），
@@ -310,26 +399,28 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 ├── app/
 │   ├── settings.py             # 环境变量与默认演练场景
 │   ├── timeplan.py             # 纽约 DST 双 01:30 -> UTC 瞬间（含往返校验）
-│   ├── schemas.py              # /docs 请求模型与校验
-│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots/rounds/calls/fault/events）
-│   ├── k8s_store.py            # 模拟 API SQLite（k8s_jobs + 请求日志，唯一约束）
-│   ├── k8s_client.py           # httpx 客户端、两类故障注入、Job 清单构造
-│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/先查后建/状态流转
-│   ├── api_server.py           # 模拟 K8s API FastAPI（:8001）
+│   ├── schemas.py              # /docs 请求模型与校验（含 RestrictedInspectionIn）
+│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots/rounds/calls/fault/events，含旧库迁移）
+│   ├── k8s_store.py            # 模拟 API SQLite（k8s_jobs + rbac_policies + 请求日志）
+│   ├── k8s_client.py           # httpx 客户端、故障注入、SAR 调用、受限/普通 Job 清单构造
+│   ├── authz.py                # 【新】授权核查引擎：集群优先/降级/独立额度/三态结论
+│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/先查后建/受限核查与暂缓建单
+│   ├── api_server.py           # 模拟 K8s API FastAPI（:8001，含 SAR 与 /sim/rbac）
 │   └── main.py                 # 控制器 FastAPI（:8000，/docs 与全部查询端点）
 ├── scripts/
-│   ├── self_test.py            # 52 项 E2E（spawn 自动双进程+真实重启 / remote / --docker）
+│   ├── self_test.py            # 81 项 E2E（S0–S9，spawn 双进程+真实重启 / remote / --docker）
 │   └── run_local.sh            # 本地双进程一键启动
 ├── tests/
 │   ├── test_timeplan.py        # 7 项时区测试
-│   └── test_reconcile.py       # 6 项轮次/故障/重启测试
+│   ├── test_reconcile.py       # 6 项轮次/故障/重启测试
+│   └── test_authz.py           # 【新】7 项授权核查/受限建单/额度隔离测试
 └── docs/
     ├── selftest-report.md      # 最近一次 E2E 逐项报告
     └── selftest-console.log    # 最近一次 E2E 完整控制台日志
 ```
 
 交付前已核对：`python -m compileall` 与两应用导入均通过；
-`pytest` 13/13；E2E 52/52；工作区无残留测试进程与临时数据库
+`pytest` 20/20；E2E 81/81；工作区无残留测试进程与临时数据库
 （自测数据在 `/tmp/cron-drill-selftest-*`，仓库内不产生 `data/`）。
 
 ---
@@ -355,12 +446,19 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 3. **虚拟时钟手动推进、轮次显式触发**：这是题目“推进时钟 + 每轮设额度”的
    演练形态，没有后台定时 worker 自动跑轮；接入真实 CronJob 控制器时，
    `run_round` 的对账逻辑可直接复用，时钟换成真实时间与 `startingDeadlineSeconds`。
-4. **模拟 K8s API 只覆盖 Job 最小表面**（list/create/get + 等值标签选择器、
-   K8s 风格 409/404 响应），不执行容器、不涉及 RBAC/etcd/真实 CronJob 控制器；
-   Job 清单中的 `bitnami/kubectl` 巡检命令不会真正拉取执行。
-5. 未配置 ruff/mypy/CI；未做浏览器级 Swagger 点击自动化（已校验 `/docs`
+4. **模拟 K8s API 只覆盖最小表面**：Batch/v1 Job（list/create/get + 等值标签选择器、
+   K8s 风格 409/404 响应）与 authorization.k8s.io/v1 的 SubjectAccessReview
+   （仅 pods/events、list、ServiceAccount 主体），不执行容器、不涉及 etcd/
+   真实 CronJob 控制器/准入 Webhook；RBAC 是显式登记的扁平策略表，未模拟
+   Role/RoleBinding 对象与用户组、聚合规则等；Job 清单中的 `bitnami/kubectl`
+   巡检命令不会真正拉取执行。
+5. **受限巡检的演练边界**：授权核查每轮按当前策略重新执行、不跨轮缓存；
+   `held_authorization` 是可重试状态而非终态，若 Job 额度在建单中途耗尽，
+   已建与未建计划点的授权快照来自同一轮（下轮会重新核查）；SAR 传输失败按
+   “已发出”扣费并记 `unverified`，不会自动重试。
+6. 未配置 ruff/mypy/CI；未做浏览器级 Swagger 点击自动化（已校验 `/docs`
    返回 200、OpenAPI 含端点与预填示例）。
-6. 默认剧本固定在 **2026-11-01**（2026 年拨回日）；`timezone/local_time/dates`
+7. 默认剧本固定在 **2026-11-01**（2026 年拨回日）；`timezone/local_time/dates`
    均已参数化，其他年份/时区可在配置中直接改；春季跳变日 01:30 等边界由
    `timeplan` 的 UTC 往返校验处理（01:30 本身在春令跳变 02:00 之前，不受缺失小时影响）。
-7. 本次改动按惯例保留在工作区未自动提交 git；如需落库可在确认后提交。
+8. 本次改动按惯例保留在工作区未自动提交 git；如需落库可在确认后提交。

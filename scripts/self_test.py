@@ -23,6 +23,10 @@
   S4 创建请求未落库即断开 -> 真实重启控制器 -> 查询为空 -> 补跑成功且不重复；
   S5 建成后丢回执 -> 真实重启控制器 -> 查询对账发现已建 Job -> 不再创建；
   S6 多日 4 个计划点 + 每轮额度 3 的多次截断续跑；
+  S7 受限巡检：集群级授权覆盖所有目标命名空间；核查额度=1 时只发首个集群 SAR、
+     其余未核实，无获准项暂缓建单；补授权后 held 计划点重试建成受限 Job；
+  S8 集群级拒绝后逐命名空间降级核查，仅局部授权时 Job 只含获准的巡检命令；
+  S9 无任何获准项（含主体隔离）-> held_authorization 暂缓建单并说明原因；
   另校验 /docs 与 /openapi.json 可访问。
 """
 
@@ -170,6 +174,16 @@ class Stack:
         }
         missing = required - paths
         self.r.check("/openapi.json 包含全部演练端点", not missing, f"missing={sorted(missing)}")
+        if self.api_base:
+            spec_api = httpx.get(f"{self.api_base}/openapi.json", timeout=10).json()
+            api_paths = set(spec_api["paths"])
+            required_api = {
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                "/sim/rbac", "/sim/rbac/reset",
+            }
+            missing_api = required_api - api_paths
+            self.r.check("模拟 API OpenAPI 含 SAR 与 RBAC 管理端点",
+                         not missing_api, f"missing={sorted(missing_api)}")
         return ok and not missing
 
     def configure(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -178,8 +192,27 @@ class Stack:
     def advance(self, to: str) -> dict[str, Any]:
         return self.post("/api/clock/advance", {"to": to})
 
-    def run_round(self, quota: int, note: str | None = None) -> dict[str, Any]:
-        return self.post("/api/controller/round", {"quota": quota, "note": note})
+    def run_round(self, quota: int, note: str | None = None,
+                  inspection: dict[str, Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"quota": quota, "note": note}
+        if inspection is not None:
+            body["inspection"] = inspection
+        return self.post("/api/controller/round", body)
+
+    def set_rbac(self, policy: dict[str, Any], expect: int = 201) -> dict[str, Any]:
+        r = self.http.post(f"{self.api_base}/sim/rbac", json=policy)
+        if r.status_code != expect:
+            raise AssertionError(f"POST /sim/rbac -> {r.status_code}: {r.text[:400]}")
+        return r.json()
+
+    def list_rbac(self) -> list[dict[str, Any]]:
+        r = httpx.get(f"{self.api_base}/sim/rbac", timeout=10)
+        r.raise_for_status()
+        return r.json()["items"]
+
+    def reset_rbac(self) -> None:
+        r = httpx.post(f"{self.api_base}/sim/rbac/reset", timeout=10)
+        r.raise_for_status()
 
     def set_fault(self, mode: str) -> dict[str, Any]:
         return self.post("/api/fault", {"mode": mode, "one_shot": True})
@@ -580,6 +613,194 @@ def scenario_multi_day_quota_truncation(stack: Stack, rep: Reporter) -> None:
     rep.check("每轮调用数均不超过额度 3", all(r["calls_used"] <= 3 for r in rounds))
 
 
+def scenario_restricted_cluster_allow_and_quota_one(stack: Stack, rep: Reporter) -> None:
+    rep.section("S7 受限巡检：集群级授权覆盖 + 核查额度=1 的未核实语义")
+    stack.reset_rbac()
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = cfg["slots"][0]["slot_uid"], cfg["slots"][1]["slot_uid"]
+    stack.advance("2026-11-01T07:30:00Z")
+    sa = {"namespace": "inspection", "name": "inspector-sa"}
+    targets = ["team-a", "team-b"]
+
+    # ---- 7a 核查额度=1：只发出第一个集群级 SAR（pods），其余全部未核实
+    r1 = stack.run_round(
+        20, note="S7a auth_quota=1",
+        inspection={"service_account": "inspector-sa",
+                    "target_namespaces": targets, "auth_check_quota": 1},
+    )
+    authz1 = r1["authorization"]
+    rep.check("额度1：实发 SAR 恰好 1 次",
+              authz1["auth_checks_used"] == 1 and len([
+                  q for q in stack.api_requests()
+                  if "subjectaccessreviews" in q["path"]
+              ]) == 1,
+              f"used={authz1['auth_checks_used']}")
+    sent_req = [q for q in authz1["requests"] if q["request_sent"]]
+    rep.check("唯一实发为 pods 集群级 SAR 且结论 denied（无策略）",
+              len(sent_req) == 1 and sent_req[0]["resource"] == "pods"
+              and sent_req[0]["namespace"] is None and sent_req[0]["verdict"] == "denied",
+              json.dumps(sent_req, ensure_ascii=False))
+    rep.check("4 个条目全部 unverified",
+              authz1["verdict_counts"] == {"allowed": 0, "denied": 0, "unverified": 4},
+              json.dumps(authz1["verdict_counts"], ensure_ascii=False))
+    rep.check("无获准项 -> 轮次 held_authorization 且不建 Job",
+              r1["round"]["status"] == "held_authorization" and len(stack.api_jobs()) == 0
+              and all(s["status"] == "held_authorization" for s in stack.slots()),
+              f"status={r1['round']['status']} jobs={len(stack.api_jobs())}")
+    # Job 额度不受 SAR 影响：本轮没有任何 query/create 调用
+    job_calls = [c for c in r1["calls"] if c["kind"] in ("query", "create")]
+    rep.check("暂缓建单轮 Job API 调用为 0（SAR 独立计数）", job_calls == [])
+
+    # ---- 7b 配置集群级 pods/events 允许后重跑：2 次集群 SAR 覆盖全部命名空间
+    for resource in ("pods", "events"):
+        stack.set_rbac({"subject": sa, "scope": "cluster",
+                        "resource": resource, "verb": "list", "allowed": True})
+    r2 = stack.run_round(
+        20, note="S7b cluster allow",
+        inspection={"service_account": "inspector-sa",
+                    "target_namespaces": targets, "auth_check_quota": 10},
+    )
+    authz2 = r2["authorization"]
+    rep.check("集群允许：实发 2 次集群级 SAR，无命名空间级请求",
+              authz2["auth_checks_used"] == 2
+              and all(q["namespace"] is None for q in authz2["requests"])
+              and all(q["verdict"] == "allowed" for q in authz2["requests"]),
+              f"used={authz2['auth_checks_used']}")
+    rep.check("集群允许覆盖两个命名空间的 4 个条目",
+              authz2["granted"] == {"team-a": ["events", "pods"],
+                                    "team-b": ["events", "pods"]},
+              json.dumps(authz2["granted"], ensure_ascii=False))
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("held 计划点重试后全部 created",
+              slots[u1]["status"] == "created" and slots[u2]["status"] == "created",
+              f"{slots[u1]['status']} / {slots[u2]['status']}")
+    jobs = stack.api_jobs()
+    rep.check("模拟 API 中建成 2 个受限 Job", len(jobs) == 2,
+              f"jobs={[j['metadata']['name'] for j in jobs]}")
+    for job in jobs:
+        pod_spec = job["spec"]["template"]["spec"]
+        script = pod_spec["containers"][0]["command"][2]
+        rep.check(
+            f"Job {job['metadata']['name']} 使用 inspector-sa 且落在 inspection 命名空间",
+            pod_spec.get("serviceAccountName") == "inspector-sa"
+            and job["metadata"]["namespace"] == "inspection",
+        )
+        rep.check(
+            f"Job {job['metadata']['name']} 逐命名空间巡检且无 -A 全集群扫描",
+            "kubectl get pods -n team-a" in script
+            and "kubectl get pods -n team-b" in script
+            and "kubectl get pods -A" not in script,
+        )
+    # 轮次台账：SAR 与 Job 调用分开类型，序号连续
+    kinds = [c["kind"] for c in r2["calls"]]
+    seqs = [c["seq"] for c in r2["calls"]]
+    rep.check("台账含 2 authz + 2 query + 2 create 且 seq 连续",
+              kinds.count("authz") == 2 and kinds.count("query") == 2
+              and kinds.count("create") == 2 and seqs == list(range(1, 7)),
+              f"kinds={kinds}")
+
+
+def scenario_restricted_partial_authorization(stack: Stack, rep: Reporter) -> None:
+    rep.section("S8 受限巡检：集群拒绝 + 仅局部命名空间授权的实际 Job 清单")
+    stack.reset_rbac()
+    stack.configure(CANONICAL_CONFIG)
+    stack.advance("2026-11-01T07:30:00Z")
+    sa = {"namespace": "inspection", "name": "inspector-sa"}
+
+    # 集群级 pods/events 均拒绝；team-a 仅 pods 允许，team-b 仅 events 允许
+    for resource in ("pods", "events"):
+        stack.set_rbac({"subject": sa, "scope": "cluster",
+                        "resource": resource, "verb": "list", "allowed": False})
+    stack.set_rbac({"subject": sa, "scope": "namespace", "namespace": "team-a",
+                    "resource": "pods", "verb": "list", "allowed": True})
+    stack.set_rbac({"subject": sa, "scope": "namespace", "namespace": "team-b",
+                    "resource": "events", "verb": "list", "allowed": True})
+
+    r = stack.run_round(
+        20, note="S8 partial",
+        inspection={"service_account": "inspector-sa",
+                    "target_namespaces": ["team-a", "team-b"], "auth_check_quota": 10},
+    )
+    authz = r["authorization"]
+    # 2 集群级 + 2 资源 × 2 命名空间 = 6 次实发
+    rep.check("集群拒绝后降级：实发 6 次 SAR（2 集群 + 4 命名空间）",
+              authz["auth_checks_used"] == 6
+              and len([q for q in stack.api_requests()
+                       if "subjectaccessreviews" in q["path"]]) == 6,
+              f"used={authz['auth_checks_used']}")
+    rep.check("逐项结论：2 允许 / 2 拒绝 / 0 未核实",
+              authz["verdict_counts"] == {"allowed": 2, "denied": 2, "unverified": 0},
+              json.dumps(authz["verdict_counts"], ensure_ascii=False))
+    rep.check("获准矩阵 team-a=pods、team-b=events",
+              authz["granted"] == {"team-a": ["pods"], "team-b": ["events"]},
+              json.dumps(authz["granted"], ensure_ascii=False))
+    rep.check("有获准项 -> 轮次 completed 且建成 2 个 Job",
+              r["round"]["status"] == "completed" and len(stack.api_jobs()) == 2)
+
+    jobs = {j["metadata"]["name"]: j for j in stack.api_jobs()}
+    expected_names = {"inspect-ny-20261101t0530z", "inspect-ny-20261101t0630z"}
+    rep.check("Job 名与双 01:30 计划点一致", set(jobs) == expected_names,
+              f"names={sorted(jobs)}")
+    for name, job in jobs.items():
+        script = job["spec"]["template"]["spec"]["containers"][0]["command"][2]
+        rep.check(
+            f"{name} 只含获准命令（team-a pods、team-b events），无越权命令",
+            "kubectl get pods -n team-a" in script
+            and "kubectl get events -n team-b" in script
+            and "kubectl get pods -n team-b" not in script
+            and "kubectl get events -n team-a" not in script,
+            script.replace("; ", ";\n")[:400],
+        )
+        rep.check(f"{name} 注解含授权快照与 SA 主体",
+                  job["metadata"]["annotations"].get("drill/authz-subject")
+                  == "system:serviceaccount:inspection:inspector-sa"
+                  and '"team-a": ["pods"]' in
+                  job["metadata"]["annotations"].get("drill/authz-snapshot", ""))
+    # 模拟 API 的请求日志可独立核对 SAR 实发路径
+    sar_paths = [q["path"] for q in stack.api_requests()
+                 if "subjectaccessreviews" in q["path"]]
+    rep.check("模拟 API 请求日志记录 6 条 SAR POST", len(sar_paths) == 6,
+              f"sar={len(sar_paths)}")
+
+
+def scenario_restricted_no_grant_holds(stack: Stack, rep: Reporter) -> None:
+    rep.section("S9 受限巡检：全部拒绝（含只读账号无策略）-> 暂缓建单并说明原因")
+    stack.reset_rbac()
+    stack.configure(CANONICAL_CONFIG)
+    stack.advance("2026-11-01T07:30:00Z")
+    # 不给 inspector-sa 配置任何策略；另配一个无关账号，证明判定按主体隔离
+    stack.set_rbac({"subject": {"namespace": "inspection", "name": "other-sa"},
+                    "scope": "cluster", "resource": "pods",
+                    "verb": "list", "allowed": True})
+    r = stack.run_round(
+        20, note="S9 no grant",
+        inspection={"service_account": "inspector-sa",
+                    "target_namespaces": ["team-a"], "auth_check_quota": 10},
+    )
+    authz = r["authorization"]
+    rep.check("无策略主体：全部条目 denied、0 allowed",
+              authz["verdict_counts"]["allowed"] == 0
+              and authz["verdict_counts"]["denied"] == 2,
+              json.dumps(authz["verdict_counts"], ensure_ascii=False))
+    rep.check("轮次 held_authorization，API 中 0 个 Job",
+              r["round"]["status"] == "held_authorization"
+              and len(stack.api_jobs()) == 0)
+    held = [o for o in r["outcomes"] if o["action"] == "held_without_authorization"]
+    rep.check("回包逐项说明暂缓原因（含实发 SAR 计数）",
+              len(held) == 2 and all("无任何 allowed" in o["reason"] for o in held),
+              held[0]["reason"] if held else "missing")
+    # 非法主体/资源的 SAR 被模拟 API 以 422 拒绝受理
+    bad = httpx.post(
+        f"{stack.api_base}/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        json={"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview",
+              "spec": {"user": "alice",
+                       "resourceAttributes": {"verb": "list", "resource": "pods"}}},
+        timeout=10,
+    )
+    rep.check("非 ServiceAccount 主体的 SAR 返回 422", bad.status_code == 422,
+              f"status={bad.status_code}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="CronJob 补跑演练端到端自测")
     parser.add_argument("--base-url", default=None, help="已运行控制器地址（远程模式）")
@@ -630,6 +851,9 @@ def main() -> int:
         scenario_disconnect_restart_catchup(stack, rep)
         scenario_receipt_lost_restart_reconcile(stack, rep)
         scenario_multi_day_quota_truncation(stack, rep)
+        scenario_restricted_cluster_allow_and_quota_one(stack, rep)
+        scenario_restricted_partial_authorization(stack, rep)
+        scenario_restricted_no_grant_holds(stack, rep)
     except Exception as exc:  # noqa: BLE001
         rep.check("脚本异常中断", False, repr(exc))
         import traceback

@@ -60,8 +60,128 @@ class K8sStore:
                     status INTEGER,
                     detail TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS rbac_policies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject_namespace TEXT NOT NULL,
+                    subject_name TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    namespace TEXT,
+                    resource TEXT NOT NULL,
+                    verb TEXT NOT NULL,
+                    allowed INTEGER NOT NULL,
+                    updated_real TEXT NOT NULL,
+                    UNIQUE(subject_namespace, subject_name, scope, namespace, resource, verb)
+                );
                 """
             )
+
+    # ------------------------------------------------------------ RBAC 策略
+    def upsert_rbac_policy(
+        self, *, subject_namespace: str, subject_name: str, scope: str,
+        namespace: str | None, resource: str, verb: str, allowed: bool,
+    ) -> dict[str, Any]:
+        """登记/覆盖一条模拟 RBAC 授权策略。
+
+        scope=cluster 时 namespace 必须为 None（集群级授权，覆盖所有命名空间）；
+        scope=namespace 时 namespace 必填（仅对该命名空间生效）。
+        """
+        if scope not in ("cluster", "namespace"):
+            raise ValueError("scope 必须是 cluster 或 namespace")
+        if scope == "cluster" and namespace:
+            raise ValueError("集群级策略的 namespace 必须为空")
+        if scope == "namespace" and not namespace:
+            raise ValueError("命名空间级策略必须提供 namespace")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO rbac_policies(
+                    subject_namespace, subject_name, scope, namespace, resource, verb,
+                    allowed, updated_real
+                ) VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(subject_namespace, subject_name, scope, namespace, resource, verb)
+                DO UPDATE SET allowed=excluded.allowed, updated_real=excluded.updated_real
+                """,
+                (subject_namespace, subject_name, scope, namespace, resource, verb,
+                 1 if allowed else 0, now_real_iso()),
+            )
+        return self._rbac_row(
+            subject_namespace, subject_name, scope, namespace, resource, verb
+        )  # type: ignore[return-value]
+
+    def list_rbac_policies(
+        self, subject_namespace: str | None = None, subject_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT * FROM rbac_policies "
+            "WHERE (? IS NULL OR subject_namespace=?) AND (? IS NULL OR subject_name=?) "
+            "ORDER BY subject_namespace, subject_name, scope, namespace, resource, verb"
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                sql, (subject_namespace, subject_namespace, subject_name, subject_name)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def reset_rbac(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM rbac_policies")
+
+    def evaluate_access(
+        self, *, subject_namespace: str, subject_name: str,
+        resource: str, verb: str, namespace: str | None,
+    ) -> dict[str, Any]:
+        """模拟 Kubernetes 授权判定：命中策略按策略 allowed 返回，否则默认拒绝。
+
+        namespace 为空表示集群级（非命名空间范围）核查；命名空间级核查同时
+        参考集群级策略与该命名空间策略，集群级允许覆盖命名空间级配置。
+        """
+        with self._lock:
+            if namespace:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM rbac_policies
+                    WHERE subject_namespace=? AND subject_name=? AND resource=? AND verb=?
+                      AND ((scope='cluster' AND namespace IS NULL)
+                           OR (scope='namespace' AND namespace=?))
+                    ORDER BY scope DESC
+                    """,
+                    (subject_namespace, subject_name, resource, verb, namespace),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM rbac_policies
+                    WHERE subject_namespace=? AND subject_name=? AND resource=? AND verb=?
+                      AND scope='cluster' AND namespace IS NULL
+                    """,
+                    (subject_namespace, subject_name, resource, verb),
+                ).fetchone()
+        if row is None:
+            return {
+                "allowed": False,
+                "reason": "NoPolicyMatched",
+                "evaluated_policy": None,
+            }
+        policy = dict(row)
+        return {
+            "allowed": bool(policy["allowed"]),
+            "reason": "PolicyMatched" if policy["allowed"] else "PolicyDenied",
+            "evaluated_policy": policy,
+        }
+
+    def _rbac_row(
+        self, subject_namespace: str, subject_name: str, scope: str,
+        namespace: str | None, resource: str, verb: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM rbac_policies WHERE subject_namespace=? AND subject_name=? "
+                "AND scope=? AND namespace IS ? AND resource=? AND verb=?",
+                (subject_namespace, subject_name, scope, namespace, resource, verb),
+            ).fetchone()
+        return dict(row) if row else None
+
 
     # ---------------------------------------------------------------- jobs
     def insert_job(self, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +243,7 @@ class K8sStore:
             return int(self._conn.execute("SELECT COUNT(*) AS c FROM k8s_jobs").fetchone()["c"])
 
     def reset(self) -> None:
+        """清空 Job 与请求日志；RBAC 策略保留（授权配置独立于演练场景）。"""
         with self._lock:
             self._conn.execute("DELETE FROM k8s_jobs")
             self._conn.execute("DELETE FROM k8s_request_log")
